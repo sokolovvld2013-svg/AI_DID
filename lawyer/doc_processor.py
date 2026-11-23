@@ -1001,6 +1001,183 @@ def _table_to_text(table) -> str:
     return "\n".join(rows)
 
 
+# --- Автонумерация пунктов DOCX ---------------------------------------------
+# Word хранит номера пунктов отдельно от текста (w:numPr + numbering.xml),
+# а python-docx отдаёт только текст абзаца. Без восстановления номеров модель
+# видит «Обеспечительный взнос…» без «6.1.» и путает соседние пункты (6.1/6.2).
+_ROMAN_NUMERALS = (
+    (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"),
+    (100, "c"), (90, "xc"), (50, "l"), (40, "xl"),
+    (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i"),
+)
+_MAX_NUMBERING_LEVELS = 9
+# Абзац уже начинается с номера пункта — второй номер не добавляем.
+_CLAUSE_NUMBER_RE = re.compile(r"^\s*\d{1,3}(?:\.\d{1,3})*[.)]\s+\S")
+
+
+def _to_int(value: str | None, default: int) -> int:
+    try:
+        return int(value) if value is not None else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _roman_number(value: int) -> str:
+    out: list[str] = []
+    for number, letters in _ROMAN_NUMERALS:
+        while value >= number:
+            out.append(letters)
+            value -= number
+    return "".join(out)
+
+
+def _letter_number(value: int) -> str:
+    out: list[str] = []
+    while value > 0:
+        value, rem = divmod(value - 1, 26)
+        out.append(chr(ord("a") + rem))
+    return "".join(reversed(out))
+
+
+def _format_number(value: int, num_fmt: str) -> str:
+    if num_fmt == "decimalZero":
+        return f"{value:02d}"
+    if num_fmt == "upperRoman":
+        return _roman_number(value).upper()
+    if num_fmt == "lowerRoman":
+        return _roman_number(value)
+    if num_fmt == "upperLetter":
+        return _letter_number(value).upper()
+    if num_fmt == "lowerLetter":
+        return _letter_number(value)
+    return str(value)
+
+
+class _DocxNumbering:
+    """Восстанавливает префикс автонумерации абзаца: «6.1. »."""
+
+    def __init__(self, document) -> None:
+        from docx.oxml.ns import qn
+
+        self._q = qn
+        self._num_to_abstract: dict[str, str] = {}
+        self._overrides: dict[tuple[str, int], int] = {}
+        self._levels: dict[str, dict[int, dict]] = {}
+        self._counters: dict[str, list[int]] = {}
+        self._load(document)
+
+    def _value(self, element, tag: str, default: str | None = None) -> str | None:
+        if element is None:
+            return default
+        child = element.find(self._q(tag))
+        if child is None:
+            return default
+        return child.get(self._q("w:val")) or default
+
+    def _load(self, document) -> None:
+        try:
+            numbering = document.part.numbering_part.element
+        except Exception:
+            return
+
+        for num in numbering.findall(self._q("w:num")):
+            num_id = num.get(self._q("w:numId"))
+            abstract_id = self._value(num, "w:abstractNumId")
+            if not num_id or not abstract_id:
+                continue
+            self._num_to_abstract[num_id] = abstract_id
+            for override in num.findall(self._q("w:lvlOverride")):
+                ilvl = _to_int(override.get(self._q("w:ilvl")), -1)
+                if ilvl < 0:
+                    continue
+                start = self._value(override, "w:startOverride")
+                if start is not None:
+                    self._overrides[(num_id, ilvl)] = _to_int(start, 1)
+
+        for abstract in numbering.findall(self._q("w:abstractNum")):
+            abstract_id = abstract.get(self._q("w:abstractNumId"))
+            if not abstract_id:
+                continue
+            levels: dict[int, dict] = {}
+            for lvl in abstract.findall(self._q("w:lvl")):
+                ilvl = _to_int(lvl.get(self._q("w:ilvl")), -1)
+                if ilvl < 0:
+                    continue
+                levels[ilvl] = {
+                    "start": _to_int(self._value(lvl, "w:start"), 1),
+                    "fmt": self._value(lvl, "w:numFmt", "decimal") or "decimal",
+                    "text": self._value(lvl, "w:lvlText", "") or "",
+                    "suff": self._value(lvl, "w:suff", "space") or "space",
+                }
+            self._levels[abstract_id] = levels
+
+    def _paragraph_num(self, paragraph) -> tuple[str | None, int]:
+        direct = None
+        p_pr = paragraph._p.pPr
+        if p_pr is not None:
+            direct = p_pr.find(self._q("w:numPr"))
+
+        from_style = None
+        style = paragraph.style
+        seen: set[int] = set()
+        while style is not None and id(style) not in seen:
+            seen.add(id(style))
+            style_pr = style.element.pPr
+            if style_pr is not None:
+                from_style = style_pr.find(self._q("w:numPr"))
+                if from_style is not None:
+                    break
+            style = style.base_style
+
+        if direct is None and from_style is None:
+            return None, 0
+        # Абзац может переопределять только уровень, а numId брать из стиля.
+        num_id = self._value(direct, "w:numId") or self._value(from_style, "w:numId")
+        ilvl_raw = self._value(direct, "w:ilvl")
+        if ilvl_raw is None:
+            ilvl_raw = self._value(from_style, "w:ilvl")
+        ilvl = _to_int(ilvl_raw, 0)
+        return num_id, max(0, min(ilvl, _MAX_NUMBERING_LEVELS - 1))
+
+    def _render(self, template: str, counters: list[int], levels: dict[int, dict]) -> str:
+        def repl(match: re.Match[str]) -> str:
+            index = int(match.group(1)) - 1
+            if not 0 <= index < _MAX_NUMBERING_LEVELS:
+                return ""
+            ref_level = levels.get(index) or {}
+            ref_fmt = ref_level.get("fmt", "decimal")
+            if ref_fmt in ("bullet", "none"):
+                return ""
+            value = counters[index] or _to_int(ref_level.get("start"), 1)
+            return _format_number(value, ref_fmt)
+
+        return re.sub(r"%([1-9])", repl, template)
+
+    def prefix(self, paragraph) -> str:
+        num_id, ilvl = self._paragraph_num(paragraph)
+        if not num_id or num_id == "0":
+            return ""
+        abstract_id = self._num_to_abstract.get(num_id)
+        if not abstract_id:
+            return ""
+        levels = self._levels.get(abstract_id) or {}
+        level = levels.get(ilvl)
+        if not level or level["fmt"] in ("bullet", "none"):
+            return ""
+
+        counters = self._counters.setdefault(num_id, [0] * _MAX_NUMBERING_LEVELS)
+        if counters[ilvl] == 0:
+            counters[ilvl] = self._overrides.get((num_id, ilvl), level["start"])
+        else:
+            counters[ilvl] += 1
+        for deeper in range(ilvl + 1, _MAX_NUMBERING_LEVELS):
+            counters[deeper] = 0
+
+        template = level["text"] or f"%{ilvl + 1}."
+        rendered = self._render(template, counters, levels)
+        return f"{rendered} " if rendered else ""
+
+
 def _read_docx(path: Path) -> list[dict[str, Any]]:
     try:
         from docx import Document
@@ -1010,11 +1187,15 @@ def _read_docx(path: Path) -> list[dict[str, Any]]:
         raise RuntimeError(_DOCX_INSTALL_HINT) from e
 
     doc = Document(str(path))
+    numbering = _DocxNumbering(doc)
     parts: list[str] = []
     for block in _iter_docx_blocks(doc):
         if isinstance(block, Paragraph):
             text = (block.text or "").strip()
             if text:
+                prefix = numbering.prefix(block)
+                if prefix and not _CLAUSE_NUMBER_RE.match(text):
+                    text = f"{prefix}{text}"
                 parts.append(text)
         elif isinstance(block, Table):
             table_text = _table_to_text(block)
