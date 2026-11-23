@@ -175,8 +175,9 @@ async def test_check_without_documents_returns_json_400(client):
 
 
 def test_check_prompt_keeps_documentation_clause_reference_verbatim():
-    """Номер пункта в «Где» не должен выдумываться моделью (1.9 → 1.10)."""
+    """Номера пунктов/приложений в замечаниях не должны подменяться моделью."""
     from tenders.services.check_context import CHECK_SYSTEM_PROMPT
 
-    assert "поле «Где» бери только из переданных фрагментов документации" in CHECK_SYSTEM_PROMPT
+    assert "Номера пунктов, подпунктов и приложений" in CHECK_SYSTEM_PROMPT
     assert "1.9 — не пиши 1.10" in CHECK_SYSTEM_PROMPT
+    assert "6.1 Приложения № 4 — не пиши п. 6.2" in CHECK_SYSTEM_PROMPT
