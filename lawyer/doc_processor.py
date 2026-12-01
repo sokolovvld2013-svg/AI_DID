@@ -1062,6 +1062,7 @@ class _DocxNumbering:
         self._q = qn
         self._num_to_abstract: dict[str, str] = {}
         self._overrides: dict[tuple[str, int], int] = {}
+        self._level_overrides: dict[tuple[str, int], dict] = {}
         self._levels: dict[str, dict[int, dict]] = {}
         self._counters: dict[str, list[int]] = {}
         self._load(document)
@@ -1073,6 +1074,21 @@ class _DocxNumbering:
         if child is None:
             return default
         return child.get(self._q("w:val")) or default
+
+    def _parse_level(self, lvl) -> dict:
+        return {
+            "start": _to_int(self._value(lvl, "w:start"), 1),
+            "fmt": self._value(lvl, "w:numFmt", "decimal") or "decimal",
+            "text": self._value(lvl, "w:lvlText", "") or "",
+            "suff": self._value(lvl, "w:suff", "space") or "space",
+        }
+
+    def _level(self, num_id: str, ilvl: int, levels: dict[int, dict]) -> dict | None:
+        level = dict(levels.get(ilvl) or {})
+        override = self._level_overrides.get((num_id, ilvl))
+        if override:
+            level.update(override)
+        return level or None
 
     def _load(self, document) -> None:
         try:
@@ -1093,6 +1109,14 @@ class _DocxNumbering:
                 start = self._value(override, "w:startOverride")
                 if start is not None:
                     self._overrides[(num_id, ilvl)] = _to_int(start, 1)
+                # Word может переопределять уровень целиком через вложенный w:lvl
+                # (например, «Начать с 2» для заголовков после ручного «1.»).
+                level_override = override.find(self._q("w:lvl"))
+                if level_override is not None:
+                    parsed = self._parse_level(level_override)
+                    self._level_overrides[(num_id, ilvl)] = parsed
+                    if self._value(level_override, "w:start") is not None:
+                        self._overrides[(num_id, ilvl)] = parsed["start"]
 
         for abstract in numbering.findall(self._q("w:abstractNum")):
             abstract_id = abstract.get(self._q("w:abstractNumId"))
@@ -1103,12 +1127,7 @@ class _DocxNumbering:
                 ilvl = _to_int(lvl.get(self._q("w:ilvl")), -1)
                 if ilvl < 0:
                     continue
-                levels[ilvl] = {
-                    "start": _to_int(self._value(lvl, "w:start"), 1),
-                    "fmt": self._value(lvl, "w:numFmt", "decimal") or "decimal",
-                    "text": self._value(lvl, "w:lvlText", "") or "",
-                    "suff": self._value(lvl, "w:suff", "space") or "space",
-                }
+                levels[ilvl] = self._parse_level(lvl)
             self._levels[abstract_id] = levels
 
     def _paragraph_num(self, paragraph) -> tuple[str | None, int]:
@@ -1161,11 +1180,21 @@ class _DocxNumbering:
         if not abstract_id:
             return ""
         levels = self._levels.get(abstract_id) or {}
-        level = levels.get(ilvl)
+        level = self._level(num_id, ilvl, levels)
         if not level or level["fmt"] in ("bullet", "none"):
             return ""
 
         counters = self._counters.setdefault(num_id, [0] * _MAX_NUMBERING_LEVELS)
+        # Если список начался с подпункта (ilvl > 0), родительские уровни
+        # в Word уже считаются начатыми. Иначе следующий заголовок уровня 0
+        # получит 1 вместо 2: в договоре после п. 1.3–1.5 идёт раздел 2.
+        for parent in range(ilvl):
+            if counters[parent] == 0:
+                parent_level = self._level(num_id, parent, levels)
+                if parent_level and parent_level["fmt"] not in ("bullet", "none"):
+                    counters[parent] = self._overrides.get(
+                        (num_id, parent), parent_level["start"]
+                    )
         if counters[ilvl] == 0:
             counters[ilvl] = self._overrides.get((num_id, ilvl), level["start"])
         else:
@@ -1174,7 +1203,11 @@ class _DocxNumbering:
             counters[deeper] = 0
 
         template = level["text"] or f"%{ilvl + 1}."
-        rendered = self._render(template, counters, levels)
+        effective_levels = {
+            index: self._level(num_id, index, levels) or {}
+            for index in range(_MAX_NUMBERING_LEVELS)
+        }
+        rendered = self._render(template, counters, effective_levels)
         return f"{rendered} " if rendered else ""
 
 

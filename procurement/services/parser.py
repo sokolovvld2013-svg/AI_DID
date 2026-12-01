@@ -15,7 +15,7 @@ from lawyer.doc_processor import load_document
 logger = logging.getLogger(__name__)
 
 # Увеличивать при изменении логики извлечения текста (инвалидация disk cache).
-PARSE_VERSION = 4
+PARSE_VERSION = 5
 
 SECTION_KEYS = {
     1: "general",
